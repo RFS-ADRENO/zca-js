@@ -48,6 +48,7 @@ export type { FindUserResponse } from "./apis/findUser.js";
 export type { FindUserByUsernameResponse } from "./apis/findUserByUsername.js";
 export type { ForwardMessageSuccess, ForwardMessageFail, ForwardMessagePayload, ForwardMessageResponse } from "./apis/forwardMessage.js";
 export type { GetAliasListResponse } from "./apis/getAliasList.js";
+export type { GetAliasListV2Response } from "./apis/getAliasListV2.js";
 export type { GetAllFriendsResponse } from "./apis/getAllFriends.js";
 export type { GetAllGroupsResponse } from "./apis/getAllGroups.js";
 export type { GetArchivedChatListResponse } from "./apis/getArchivedChatList.js";
