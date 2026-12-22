@@ -4,9 +4,10 @@ import { SyncDeviceStatus, ThreadType, Zalo } from "../src/index.js";
 /**
  * Sync conversations and messages from your phone, like the "Sync messages" feature of Zalo Web.
  *
- * Your phone must be online with Zalo opened, you may have to confirm the request there.
+ * Your phone must be online with Zalo opened, you may have to confirm the request there. Right after a
+ * QR login where "Sync messages to this device" was ticked on the phone, no confirmation is needed.
  *
- * Usage: bun run examples/sync.ts
+ * Usage: bun run examples/sync.ts (set ZCA_JS_SYNC_DEBUG=1 to log every step of the sync)
  */
 
 const zalo = new Zalo();

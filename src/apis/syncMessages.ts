@@ -15,10 +15,12 @@ import {
     type SyncQuery,
     type SyncSessionSettings,
 } from "../sync/session.js";
+import { createSyncDebugLogger, SYNC_DEBUG_ENV, type SyncDebugLogger } from "../sync/debug.js";
 import { loadZProto } from "../sync/zproto.js";
 import { apiFactory } from "../utils.js";
 
 export { SyncDeviceStatus };
+export type { SyncDebugLogger };
 
 export type SyncProgress =
     | { type: "device_status"; status: SyncDeviceStatus }
@@ -56,6 +58,21 @@ export type SyncMessagesOptions = {
      * @default 30000
      */
     batchTimeout?: number;
+    /**
+     * One-time key that lets the phone accept the sync without asking the user again.
+     *
+     * When "Sync messages to this device" is ticked on the phone while it approves a QR login, Zalo sends
+     * this key to the new session (`sync_event` with `act: "transfer_after_login"`, `data.temp_key`) and
+     * the listener keeps it. By default the key kept by the listener is used if it was received in the
+     * last 2 minutes, set to `false` to never send one.
+     */
+    tempKey?: string | false;
+    /**
+     * Log every step of the sync (no keys, ids or message content): `true` to log to the console, or a
+     * function to receive the logs. When omitted, the `ZCA_JS_SYNC_DEBUG=1` environment variable turns
+     * console logging on.
+     */
+    debug?: boolean | SyncDebugLogger;
     onProgress?: (progress: SyncProgress) => unknown;
 };
 
@@ -154,20 +171,38 @@ export const syncMessagesFactory = apiFactory<SyncMessagesResponse>()((api, ctx)
      */
     return async function syncMessages(options: SyncMessagesOptions = {}): Promise<SyncMessagesResponse> {
         const from = options.from ?? defaultFrom();
-        const zproto = await loadZProto(ctx);
+        const debug = createSyncDebugLogger(options.debug);
+        debug?.("sync start", { from, messages: options.messages !== false, debugEnv: SYNC_DEBUG_ENV });
+
+        const zproto = await loadZProto(ctx, debug).catch((error) => {
+            debug?.("libzproto load failed", { error: error instanceof Error ? error.message : String(error) });
+            throw error;
+        });
         // one identity key for the whole sync, one ephemeral key per request (same as Zalo Web)
         const identityKey = zproto.generateKeyPair();
+        // like Zalo Web, only the first request of a sync carries the one-time key
+        const keptTempKey = api.listener.takeSyncTempKey();
+        let tempKey = options.tempKey === false ? undefined : options.tempKey || keptTempKey;
+        debug?.("one-time key", {
+            source:
+                options.tempKey === false ? "disabled" : options.tempKey ? "option" : keptTempKey ? "listener" : "none",
+        });
         let index = 0;
 
-        const runSession = (request: Pick<SyncSessionSettings, "type" | "priority" | "queries">) =>
-            runSyncSession(ctx, api.listener, zproto, identityKey, {
+        const runSession = (request: Pick<SyncSessionSettings, "type" | "priority" | "queries">) => {
+            const settings: SyncSessionSettings = {
                 ...request,
                 index: index++,
                 deviceName: options.deviceName ?? "Chrome - Windows",
                 confirmTimeout: options.confirmTimeout ?? 120_000,
                 batchTimeout: options.batchTimeout ?? 30_000,
+                tempKey,
                 onDeviceStatus: (status) => options.onProgress?.({ type: "device_status", status }),
-            });
+                debug,
+            };
+            tempKey = undefined;
+            return runSyncSession(ctx, api.listener, zproto, identityKey, settings);
+        };
 
         const errors: SyncMessagesResponse["errors"] = [];
 
@@ -186,6 +221,11 @@ export const syncMessagesFactory = apiFactory<SyncMessagesResponse>()((api, ctx)
             }
         }
         options.onProgress?.({ type: "conversations", total: protoConversations.size });
+        debug?.("conversations decoded", {
+            chunks: conversationResult.chunks.length,
+            conversations: protoConversations.size,
+            errors: conversationResult.errors.length,
+        });
 
         // ---- messages ----
         const protoMessages = new Map<string, Map<string, SyncProtoMessage>>();
@@ -219,6 +259,11 @@ export const syncMessagesFactory = apiFactory<SyncMessagesResponse>()((api, ctx)
                     }
                 }
 
+                debug?.("messages decoded", {
+                    chunks: messageResult.chunks.length,
+                    messages: messageCount,
+                    errors: messageResult.errors.length,
+                });
                 options.onProgress?.({
                     type: "messages",
                     conversations: Math.min(i + MAX_QUERIES_PER_REQUEST, queries.length),
@@ -241,6 +286,7 @@ export const syncMessagesFactory = apiFactory<SyncMessagesResponse>()((api, ctx)
             }
         }
         const ids = await resolveIds([...noisedIds]);
+        debug?.("ids resolved", { requested: noisedIds.size, resolved: ids.size });
 
         // ids inside `meta` are noised too, they keep their noised form when Zalo cannot resolve them
         const resolveMeta = (meta?: SyncProtoMeta): SyncProtoMeta | undefined =>
@@ -274,6 +320,7 @@ export const syncMessagesFactory = apiFactory<SyncMessagesResponse>()((api, ctx)
             }),
         );
         conversations.sort((a, b) => b.lastTs - a.lastTs);
+        debug?.("sync done", { conversations: conversations.length, errors: errors.length });
 
         return { conversations, errors };
     };

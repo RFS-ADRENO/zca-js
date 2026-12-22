@@ -30,12 +30,16 @@ export type WsResponse<T = Record<string, unknown>> = {
 };
 
 /**
- * Raw control event of the "sync from another device" feature (`act_type: "transfer_sync2"`)
+ * Raw control event of the "sync from another device" feature (`act_type: "transfer_sync2"`, and
+ * `act: "transfer_after_login"`)
  */
 export type SyncControlEvent = {
     act: string;
     data: Record<string, unknown>;
 };
+
+/** How long the one-time key of a `transfer_after_login` event stays usable by default */
+const SYNC_TEMP_KEY_MAX_AGE = 120_000;
 
 type PendingRequest = {
     cmd: number;
@@ -102,6 +106,7 @@ export class Listener extends EventEmitter<ListenerEvents> {
 
     private id = 0;
     private pendingRequests = new Map<string, PendingRequest>();
+    private syncTempKey?: { key: string; receivedAt: number };
 
     constructor(
         private ctx: ContextSession,
@@ -379,12 +384,16 @@ export class Listener extends EventEmitter<ListenerEvents> {
                             );
                             if (friendEvent.isSelf && !this.selfListen) continue;
                             this.emit("friend_event", friendEvent);
-                        } else if (control.content.act_type == "transfer_sync2") {
+                        } else if (
+                            control.content.act_type == "transfer_sync2" ||
+                            control.content.act == "transfer_after_login"
+                        ) {
                             const syncData =
                                 typeof control.content.data == "string"
                                     ? JSON.parse(control.content.data)
                                     : control.content.data;
 
+                            if (control.content.act == "transfer_after_login") this.keepSyncTempKey(syncData ?? {});
                             this.emit("sync_event", { act: control.content.act, data: syncData ?? {} });
                         }
                     }
@@ -502,6 +511,33 @@ export class Listener extends EventEmitter<ListenerEvents> {
                 this.emit("error", error);
             }
         };
+    }
+
+    /**
+     * `transfer_after_login`: when "Sync messages to this device" is ticked on the phone while it
+     * approves a QR login, Zalo sends the new session a one-time key. A sync request carrying it is
+     * accepted by the phone without a second confirmation (status `BypassConfirmed`).
+     */
+    private keepSyncTempKey(data: Record<string, unknown>) {
+        const key = data.temp_key;
+        // `pc` is the kind of client the key is for: 0 = web (what zca-js logs in as), 1 = PC
+        if (typeof key != "string" || key.length == 0 || (data.pc != null && Number(data.pc) != 0)) return;
+        // like Zalo Web, ignore an event that is replayed long after it was sent
+        const ts = Number(data.ts);
+        if (ts > 0 && Math.abs(Date.now() - ts) > SYNC_TEMP_KEY_MAX_AGE) return;
+        this.syncTempKey = { key, receivedAt: Date.now() };
+    }
+
+    /**
+     * Take (at most once) the one-time sync key received after a QR login, see `syncMessages`.
+     *
+     * @param maxAge ignore a key received longer ago than this, in milliseconds
+     */
+    public takeSyncTempKey(maxAge: number = SYNC_TEMP_KEY_MAX_AGE): string | undefined {
+        const kept = this.syncTempKey;
+        this.syncTempKey = undefined;
+        if (!kept || Date.now() - kept.receivedAt > maxAge) return undefined;
+        return kept.key;
     }
 
     public stop() {

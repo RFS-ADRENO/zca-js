@@ -2,6 +2,7 @@ import type { Listener, SyncControlEvent } from "../apis/listen.js";
 import type { ContextSession } from "../context.js";
 import { ZaloApiError } from "../Errors/ZaloApiError.js";
 import { encodeBase64, randomAlphanumeric, request } from "../utils.js";
+import { shortId, type SyncDebugLogger } from "./debug.js";
 import type { ZProto, ZProtoKeyPair } from "./zproto.js";
 import { zstdDecompress } from "./zstd.js";
 
@@ -12,6 +13,7 @@ export enum SyncDeviceStatus {
     /** The phone is showing a confirmation prompt to the user */
     WaitingConfirm = 3,
     Confirmed = 4,
+    /** The request carried a valid one-time key, the phone did not ask the user */
     BypassConfirmed = 5,
     UserReject = 6,
     UserCancel = 7,
@@ -46,7 +48,13 @@ export type SyncSessionSettings = {
     deviceName: string;
     confirmTimeout: number;
     batchTimeout: number;
+    /**
+     * One-time key of the `transfer_after_login` event, lets the phone skip its confirmation prompt.
+     * Zalo Web only sends it with the first request of a sync.
+     */
+    tempKey?: string;
     onDeviceStatus?: (status: SyncDeviceStatus) => unknown;
+    debug?: SyncDebugLogger;
 };
 
 export type SyncSessionResult = {
@@ -71,7 +79,7 @@ type SyncBatch = {
     scopes: SyncScope[];
 };
 
-enum BatchType {
+export enum BatchType {
     Message = 1,
     /** carries the session keys needed to decrypt the `Message` batches of the same request */
     MetadataEmbedded = 2,
@@ -106,7 +114,7 @@ const DEVICE_ERRORS: Partial<Record<SyncDeviceStatus, string>> = {
 };
 
 /** A sync file is a list of `[uint32 little endian length][encrypted chunk]` */
-function splitChunks(file: Uint8Array) {
+export function splitChunks(file: Uint8Array) {
     const view = new DataView(file.buffer, file.byteOffset, file.byteLength);
     const chunks: Uint8Array[] = [];
 
@@ -122,11 +130,84 @@ function splitChunks(file: Uint8Array) {
     return chunks;
 }
 
+/** A batch uploaded by the phone, once downloaded */
+export type SyncBatchFile = {
+    idx: number;
+    batchType: BatchType;
+    file: Uint8Array;
+};
+
+/**
+ * Decrypt the batches of one request: the metadata batches first, they establish the session used by
+ * the others.
+ *
+ * @returns the plaintext of every chunk (still zstd compressed), metadata first
+ * @throws {ZaloApiError} When a chunk cannot be decrypted
+ */
+export function decryptSyncBatches(
+    zproto: ZProto,
+    identityKey: ZProtoKeyPair,
+    ephemeralPrivateKey: Uint8Array,
+    batches: SyncBatchFile[],
+    debug?: SyncDebugLogger,
+): Uint8Array[] {
+    const plaintexts: Uint8Array[] = [];
+    let sessionRecord: Uint8Array | null = null;
+
+    const step = (batch: SyncBatchFile, run: (chunk: Uint8Array) => Uint8Array | null) => {
+        const chunks = splitChunks(batch.file);
+        let bytes = 0;
+        chunks.forEach((chunk, i) => {
+            let plaintext: Uint8Array | null;
+            try {
+                plaintext = run(chunk);
+            } catch (error) {
+                debug?.("decrypt failed", {
+                    idx: batch.idx,
+                    batchType: batch.batchType,
+                    chunk: i,
+                    chunks: chunks.length,
+                    chunkBytes: chunk.length,
+                    error: error instanceof Error ? error.message : String(error),
+                });
+                throw error;
+            }
+            if (plaintext) {
+                plaintexts.push(plaintext);
+                bytes += plaintext.length;
+            }
+        });
+        debug?.("decrypted batch", { idx: batch.idx, batchType: batch.batchType, chunks: chunks.length, bytes });
+    };
+
+    for (const batch of batches) {
+        if (batch.batchType != BatchType.MetadataEmbedded) continue;
+        step(batch, (chunk) => {
+            const decrypted = zproto.decryptMetadata(chunk, identityKey, ephemeralPrivateKey);
+            sessionRecord = decrypted.sessionRecord;
+            return decrypted.plaintext.length > 0 ? decrypted.plaintext : null;
+        });
+    }
+
+    for (const batch of batches) {
+        if (batch.batchType == BatchType.MetadataEmbedded) continue;
+        if (batch.batchType != BatchType.Message)
+            debug?.("unknown batch type, decrypted as messages", { idx: batch.idx, batchType: batch.batchType });
+        if (!sessionRecord) throw new ZaloApiError("The phone did not send the keys to decrypt the sync data");
+        const record: Uint8Array = sessionRecord;
+        step(batch, (chunk) => zproto.decryptMessage(chunk, record).plaintext);
+    }
+
+    return plaintexts;
+}
+
 async function download(ctx: ContextSession, url: string) {
     const response = await request(ctx, url, { method: "GET" }, true);
     if (!response.ok) throw new ZaloApiError(`Failed to download sync data: ${response.status}`);
     return new Uint8Array(await response.arrayBuffer());
 }
+
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
  * One request to the phone: send it, collect every batch it uploads, then decrypt them.
@@ -146,8 +227,11 @@ export async function runSyncSession(
     identityKey: ZProtoKeyPair,
     settings: SyncSessionSettings,
 ): Promise<SyncSessionResult> {
+    const debug = settings.debug;
     const syncId = randomAlphanumeric(32);
     const ephemeralKey = zproto.generateKeyPair();
+    const log = (step: string, details?: Record<string, unknown>) =>
+        debug?.(step, { request: settings.index, syncId: shortId(syncId), ...details });
 
     const batches = new Map<number, SyncBatch>();
     let totalBatches = -1;
@@ -159,16 +243,23 @@ export async function runSyncSession(
     let timer: ReturnType<typeof setTimeout> | undefined;
     const arm = (ms: number, message: string) => {
         clearTimeout(timer);
-        timer = setTimeout(() => settle.reject(new ZaloApiError(message)), ms);
+        timer = setTimeout(() => {
+            log("timeout", { message });
+            settle.reject(new ZaloApiError(message));
+        }, ms);
     };
 
     let wakeUpSent = false;
     const onEvent = (event: SyncControlEvent) => {
         const data = event.data as Record<string, unknown>;
-        if (data.syncId != syncId) return;
+        if (data.syncId != syncId) {
+            log("event of another sync ignored", { act: event.act });
+            return;
+        }
 
         if (event.act == "transfer_status") {
             const status = Number(data.status) as SyncDeviceStatus;
+            log("device status", { status, name: SyncDeviceStatus[status] ?? "unknown" });
             settings.onDeviceStatus?.(status);
 
             const deviceError = DEVICE_ERRORS[status];
@@ -181,6 +272,7 @@ export async function runSyncSession(
                 arm(settings.confirmTimeout, "The phone did not come back online in time");
                 if (!wakeUpSent) {
                     wakeUpSent = true;
+                    log("wake up sent");
                     listener
                         .sendRequest(CMD_WAKE_UP, 0, { syncId, toDevice: TargetDevice.Mobile }, 3000)
                         .catch(() => {});
@@ -191,7 +283,10 @@ export async function runSyncSession(
             return;
         }
 
-        if (event.act != "upload_batch" && event.act != "transfer_error") return;
+        if (event.act != "upload_batch" && event.act != "transfer_error") {
+            log("unhandled event", { act: event.act });
+            return;
+        }
 
         const batch = data as unknown as SyncBatch & { errorCode?: number };
         if (typeof batch.idx != "number") return;
@@ -199,6 +294,16 @@ export async function runSyncSession(
 
         batches.set(batch.idx, batch);
         if (batch.isLast) totalBatches = batch.idx + 1;
+        log("batch", {
+            act: event.act,
+            idx: batch.idx,
+            isLast: !!batch.isLast,
+            err: batch.err,
+            batchType: batch.batchType,
+            scopes: batch.scopes?.length ?? 0,
+            received: batches.size,
+            total: totalBatches,
+        });
 
         if (batches.size == totalBatches) settle.resolve();
         else arm(settings.batchTimeout, "The phone stopped sending sync data");
@@ -208,13 +313,19 @@ export async function runSyncSession(
     let reason = DisposeReason.Error;
 
     try {
+        log("request", {
+            type: settings.type,
+            priority: settings.priority,
+            queries: settings.queries.length,
+            withTempKey: !!settings.tempKey,
+        });
         const ack = await listener.sendRequest<{ err?: number }>(CMD_REQUEST_SYNC, 0, {
             syncId,
             syncType: SyncType.Full,
             ek: encodeBase64(ephemeralKey.publicKey),
             ik: encodeBase64(identityKey.publicKey),
             toDevice: TargetDevice.Mobile,
-            tempKey: "",
+            tempKey: settings.tempKey ?? "",
             deviceName: settings.deviceName,
             req: {
                 type: settings.type,
@@ -227,15 +338,20 @@ export async function runSyncSession(
         });
 
         const ackCode = ack.code || Number(ack.data?.err ?? 0);
+        log("request ack", { code: ackCode, message: ack.message });
         if (ackCode != 0) throw new ZaloApiError(`Zalo refused the sync request: ${ack.message || ackCode}`, ackCode);
 
         // the phone answers with its status first; if it stays silent it is most likely offline
         arm(settings.confirmTimeout, "The phone did not answer the sync request, make sure it is online");
         await finished;
         reason = DisposeReason.Success;
+    } catch (error) {
+        log("request failed", { error: errorMessage(error) });
+        throw error;
     } finally {
         clearTimeout(timer);
         listener.off("sync_event", onEvent);
+        log("dispose", { reason: DisposeReason[reason] });
         // always release the session on the phone, the result of this request does not matter
         listener
             .sendRequest(CMD_DISPOSE_SESSION, 0, { syncId, toDevice: TargetDevice.Mobile, reason }, 3000)
@@ -250,28 +366,35 @@ export async function runSyncSession(
         return false;
     });
 
-    const files = await Promise.all(usable.map((batch) => download(ctx, batch.msgUrl!)));
-    const plaintexts: Uint8Array[] = [];
+    const files = await Promise.all(
+        usable.map(async (batch) => {
+            const started = Date.now();
+            try {
+                const file = await download(ctx, batch.msgUrl!);
+                log("downloaded batch", {
+                    idx: batch.idx,
+                    batchType: batch.batchType,
+                    bytes: file.length,
+                    ms: Date.now() - started,
+                });
+                return { idx: batch.idx, batchType: batch.batchType, file };
+            } catch (error) {
+                log("download failed", { idx: batch.idx, batchType: batch.batchType, error: errorMessage(error) });
+                throw error;
+            }
+        }),
+    );
 
-    // metadata batches first, they establish the session used by the others
-    let sessionRecord: Uint8Array | null = null;
-    usable.forEach((batch, i) => {
-        if (batch.batchType != BatchType.MetadataEmbedded) return;
-        for (const chunk of splitChunks(files[i])) {
-            const decrypted = zproto.decryptMetadata(chunk, identityKey, ephemeralKey.privateKey);
-            sessionRecord = decrypted.sessionRecord;
-            if (decrypted.plaintext.length > 0) plaintexts.push(decrypted.plaintext);
-        }
-    });
+    const plaintexts = decryptSyncBatches(zproto, identityKey, ephemeralKey.privateKey, files, log);
 
-    usable.forEach((batch, i) => {
-        if (batch.batchType == BatchType.MetadataEmbedded) return;
-        if (!sessionRecord) throw new ZaloApiError("The phone did not send the keys to decrypt the sync data");
-        for (const chunk of splitChunks(files[i])) {
-            plaintexts.push(zproto.decryptMessage(chunk, sessionRecord).plaintext);
-        }
-    });
+    let chunks: Uint8Array[];
+    try {
+        chunks = await Promise.all(plaintexts.map((plaintext) => zstdDecompress(plaintext)));
+    } catch (error) {
+        log("decompress failed", { error: errorMessage(error) });
+        throw error;
+    }
+    log("decompressed", { chunks: chunks.length, bytes: chunks.reduce((sum, chunk) => sum + chunk.length, 0) });
 
-    const chunks = await Promise.all(plaintexts.map((plaintext) => zstdDecompress(plaintext)));
     return { chunks, errors };
 }
