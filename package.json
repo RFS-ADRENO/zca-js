@@ -18,6 +18,7 @@
         "build:cjs": "rollup -c rollup.config.js",
         "build": "bun run build:clean && bun run build:esm && bun run build:cjs",
         "test:feat": "bun run test/feat.ts",
+        "test:unit": "node --test test/unit/*.spec.js",
         "prettier": "prettier --write .",
         "lint": "eslint .",
         "lint:fix": "eslint . --fix",
