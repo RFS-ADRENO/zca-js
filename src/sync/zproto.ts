@@ -47,9 +47,6 @@ const REQUIRED_EXPORTS = [
     "memory",
     "__wbindgen_add_to_stack_pointer",
     "__wbindgen_export_0", // store a thrown JS exception
-    "__wbindgen_export_1", // free
-    "__wbindgen_export_2", // malloc
-    "__wbindgen_export_3", // realloc
     "zprotoEd25519GenerateKeyPair",
     "zprotoed25519keypair_publicKey",
     "zprotoed25519keypair_privateKey",
@@ -113,7 +110,7 @@ function instantiate(bytes: Uint8Array): ZProto {
 
     let lastLength = 0;
     const passBytes = (data: Uint8Array) => {
-        const ptr = wasm.__wbindgen_export_2(data.length, 1) >>> 0;
+        const ptr = malloc(data.length, 1) >>> 0;
         memU8().set(data, ptr);
         lastLength = data.length;
         return ptr;
@@ -162,7 +159,7 @@ function instantiate(bytes: Uint8Array): ZProto {
                 // console_error_panic_hook: keep the message, it is attached to the next thrown error
                 lastPanic = getString(ptr, len);
             } finally {
-                wasm.__wbindgen_export_1(ptr, len, 1);
+                free(ptr, len, 1);
             }
         },
         __wbg_getRandomValues: (a, b) =>
@@ -203,6 +200,7 @@ function instantiate(bytes: Uint8Array): ZProto {
         __wbindgen_object_drop_ref: (a) => {
             takeObject(a);
         },
+        __wbindgen_error_new: (ptr, len) => addHeapObject(new Error(getString(ptr, len))),
         __wbindgen_string_new: (ptr, len) => addHeapObject(getString(ptr, len)),
         __wbindgen_throw: (ptr, len) => {
             throw new Error(getString(ptr, len));
@@ -222,6 +220,18 @@ function instantiate(bytes: Uint8Array): ZProto {
     for (const name of REQUIRED_EXPORTS) {
         if (!(name in wasm)) throw unsupported(`missing export ${name}`);
     }
+
+    // wasm-bindgen numbers these exports in an order that changes between builds, their arity does not:
+    // malloc(size, align), free(ptr, size, align), realloc(ptr, oldSize, newSize, align)
+    const findAllocator = (name: string, arity: number) => {
+        const matches = Object.keys(wasm).filter(
+            (key) => /^__wbindgen_export_\d+$/.test(key) && wasm[key].length === arity,
+        );
+        if (matches.length !== 1) throw unsupported(`cannot identify the ${name} export`);
+        return wasm[matches[0]];
+    };
+    const malloc = findAllocator("malloc", 2);
+    const free = findAllocator("free", 3);
 
     /** Call an export that returns `Result<pointer, JsValue>` through the stack return area */
     const callForPointer = (fn: (retPtr: number) => void) => {
