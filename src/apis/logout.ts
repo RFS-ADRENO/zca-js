@@ -43,14 +43,15 @@ export const logoutFactory = apiFactory<LogoutResponse>()((api, _ctx, utils) => 
 
         const setSidURLs = JSON.parse(setSidMatch[1]) as string[];
         await Promise.all(
-            setSidURLs.map((url) =>
-                utils.request(url, {
+            setSidURLs.map(async (url) => {
+                const response = await utils.request(url, {
                     method: "GET",
                     headers: {
                         Referer: "https://id.zalo.me/",
                     },
-                }),
-            ),
+                });
+                await response.body?.cancel();
+            }),
         );
 
         api.listener.stop();
